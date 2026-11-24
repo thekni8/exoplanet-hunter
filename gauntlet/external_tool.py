@@ -418,8 +418,31 @@ def run_external_tool(config, input_data, work_dir,
         return ((watchdog.peak_mb if watchdog.applied else None),
                 watchdog.applied)
 
+    def _persist_stdout(out):
+        """Persist the tool's stdout to the workdir
+        (2026-11-24): the wrapper's phase log is already
+        saved by the wrapper, but the TOOL's own prints
+        (per-sector progress, the 'Sector N raised
+        exception' line + traceback on a drop) exist only
+        on stdout — the Nov 19/Nov 24 sector-drop
+        diagnoses needed them and they were discarded.
+        Stdout is still never parsed (P-13); this file is
+        diagnostics only. Capped at 1 MB; a write failure
+        is non-fatal."""
+        try:
+            text = out or ""
+            if len(text) > 1_000_000:
+                text = text[:1_000_000] + "\n[truncated]\n"
+            with open(os.path.join(work_dir,
+                                   "tool_stdout.txt"),
+                      "w") as fh:
+                fh.write(text)
+        except OSError:
+            pass
+
     try:
         _out, err = proc.communicate(timeout=config.timeout_s)
+        _persist_stdout(_out)
     except subprocess.TimeoutExpired:
         # Kill the WHOLE process group (P-3): the wrapper may
         # have spawned children, and killing only the wrapper
@@ -434,6 +457,7 @@ def run_external_tool(config, input_data, work_dir,
         except (ProcessLookupError, PermissionError):
             pass
         _out, err = proc.communicate()
+        _persist_stdout(_out)
         peak_mb, wd_applied = _watchdog_state()
         if watchdog is not None and watchdog.killed:
             # The watchdog fired first (the timeout and the

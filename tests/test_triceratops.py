@@ -320,6 +320,25 @@ FAKE_TRI = textwrap.dedent("""\
                 # timeout: the completeness check alone must
                 # catch it.
                 self.TESS_images = self.TESS_images[:-1]
+            if behaviour == "flaky_drop":
+                # 2026-11-24: drop the last sector on the
+                # first FAKE_TRI_DROP_FAILURES builds, then
+                # build the full set — models a transient
+                # stall (e.g. a swallowed alarm on a loaded
+                # Mac) that a retry recovers from.
+                state_path = os.path.join(
+                    os.path.dirname(
+                        os.environ.get("FAKE_TRI_OBS", "")),
+                    "drop_attempts.txt")
+                count = 0
+                if os.path.exists(state_path):
+                    count = int(open(state_path).read())
+                count += 1
+                open(state_path, "w").write(str(count))
+                failures = int(os.environ.get(
+                    "FAKE_TRI_DROP_FAILURES", "0"))
+                if count <= failures:
+                    self.TESS_images = self.TESS_images[:-1]
             if behaviour == "swallow_drop":
                 # The P4-8 swallowing fake: a slow fetch
                 # inside the tool's per-sector try/except —
@@ -776,7 +795,36 @@ class TestRunTriceratopsWrapper(unittest.TestCase):
                 out["metrics"]["background_scenarios_checked"])
             validate_triceratops_output(out)
             log = Path(tmp) / "work" / "phase_log.txt"
-            self.assertIn("SECTOR DROP", log.read_text())
+            text = log.read_text()
+            self.assertIn("SECTOR DROP", text)
+            # 2026-11-24: the drop retried before failing —
+            # the log shows a SECTOR DROP on each attempt.
+            self.assertEqual(text.count("SECTOR DROP"), 2)
+
+    def test_drop_then_retry_completes(self):
+        # 2026-11-24 (sector-drop retry): a drop on the
+        # first attempt retries with a fresh build instead
+        # of failing the run — the Nov 19 (TIC 183537452)
+        # and Nov 24 (TIC 150428135) nightly failures were
+        # single-attempt drops on loaded Macs; the retry
+        # runs after the contention has usually ended.
+        with tempfile.TemporaryDirectory() as tmp:
+            fakevenv = self._fake_tri(tmp)
+            _w, out, _obs = self._run_wrapper(
+                tmp, fakevenv, _input_dict(tmp, sectors=[96, 97]),
+                behaviour="flaky_drop",
+                extra_env={"FAKE_TRI_DROP_FAILURES": "1"})
+            self.assertEqual(out["status"], "completed")
+            self.assertEqual(out["value"], 0.0032)
+            self.assertEqual(
+                out["metrics"]["sectors_requested"], 2)
+            self.assertEqual(
+                out["metrics"]["sectors_built"], 2)
+            validate_triceratops_output(out)
+            log = Path(tmp) / "work" / "phase_log.txt"
+            text = log.read_text()
+            self.assertIn("SECTOR DROP", text)
+            self.assertIn("attempt 2 done", text)
 
     def test_swallow_drop_fails_loud_at_init_budget(self):
         # P4-8: the swallowing fake — a 120 s fetch inside

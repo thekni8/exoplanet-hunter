@@ -479,6 +479,24 @@ class TestFaultInjection(unittest.TestCase):
             self.assertEqual(res.output["status"], "completed")
             self.assertEqual(res.returncode, 0)
 
+    def test_stdout_persisted_to_workdir(self):
+        # 2026-11-24: the tool's stdout is persisted to
+        # tool_stdout.txt in the workdir (diagnostics only
+        # — still never parsed). The Nov 19/Nov 24
+        # sector-drop diagnoses needed the tool's own
+        # prints and they were discarded.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = self._write_fake(tmp, "fake_noisy.py",
+                                    FAKE_NOISY)
+            work = str(Path(tmp) / "work")
+            res = run_external_tool(
+                self._config(fake), self._input(), work)
+            self.assertEqual(res.status, STATUS_COMPLETED)
+            stdout_path = Path(work) / "tool_stdout.txt"
+            self.assertTrue(stdout_path.exists())
+            self.assertIn("{not json, just noise",
+                          stdout_path.read_text())
+
     def test_noisy_stdout_with_bad_output_is_failed(self):
         # The stdout noise must not mask the JSON failure.
         with tempfile.TemporaryDirectory() as tmp:
