@@ -166,6 +166,17 @@ FOLD_WINDOW_DURATIONS = 3.0
 # fail-loud mechanism for a swallowed stall is the
 # dropped-sector check in run(): a shortfall in
 # len(TESS_images) vs the requested sectors fails the run.
+# 2026-11-24 (sector-drop retry): the check fired TWICE —
+# TIC 183537452 on 2026-11-19 (init 2445.3 s) and TIC
+# 150428135 on 2026-11-24 (init 2710.9 s), both on nights
+# a heavy campaign overlapped the 03:00 nightly. A drop
+# is now a FAILED ATTEMPT, not a final failure: the
+# wrapper discards the partial target and retries the
+# build once with a fresh target() call (the partial
+# object cannot be repaired). Only a shortfall on the
+# final attempt fails the run. The retry runs after the
+# contention that slowed the first attempt has usually
+# ended, so it normally builds the full sector set.
 # The budget below is re-derived from the measured
 # healthy-init tail — max 1,714.3 s (TIC 399571743),
 # 1,611.4 s (TOI-700c), 1,190.9 s (TIC 12999193) — and
@@ -570,6 +581,14 @@ def run(input_path, output_path):
                    f"{trilegal_fname}")
     tgt = None
     last_error = None
+    # 2026-11-24: the last sector drop, if the most recent
+    # attempt ended in one — (sectors_built,
+    # sectors_requested). A drop on the final attempt fails
+    # with the original sector-drop message (below); a drop
+    # on an earlier attempt retries. Cleared whenever a
+    # later attempt fails for another reason, so it only
+    # ever describes the final attempt.
+    last_drop = None
     for attempt in range(1, init_attempts + 1):
         np.random.seed(seed)
         _log_phase(f"target_init attempt {attempt}/"
@@ -584,12 +603,16 @@ def run(input_path, output_path):
                              trilegal_fname=trilegal_fname)
         except _PhaseTimeout as exc:
             last_error = str(exc)
+            last_drop = None
+            tgt = None
             _log_phase(f"target_init attempt {attempt} "
                        f"TIMED OUT after {exc.budget_s}s")
             continue
         except (TimeoutError, ConnectionError,
                 OSError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
+            last_drop = None
+            tgt = None
             _log_phase(f"target_init attempt {attempt} "
                        f"network error: {last_error}")
             continue
@@ -599,24 +622,54 @@ def run(input_path, output_path):
         phase_seconds["target_init"] = time.monotonic() - t_init
         _log_phase(f"target_init attempt {attempt} done in "
                    f"{phase_seconds['target_init']:.1f}s")
+        # P4-8 + 2026-11-24: fail loudly on dropped sectors
+        # — but a drop is a FAILED ATTEMPT, not a final
+        # failure. The tool's per-sector TessCut loop
+        # (triceratops.py ~242) catches every exception,
+        # prints "Sector N raised exception. Ignoring for
+        # validation." and continues — a stalled fetch (or
+        # a swallowed phase timeout) silently drops the
+        # sector and the tool returns with fewer images
+        # than requested sectors. self.sectors is never
+        # mutated, so the only honest record of what was
+        # built is len(TESS_images). On a shortfall the
+        # partial target is discarded (it cannot be
+        # repaired) and the build retries with a fresh
+        # target() call; only a shortfall on the final
+        # attempt fails the run. A missing TESS_images
+        # attribute is the same failure (the completeness
+        # is unverifiable).
+        sectors_built = len(getattr(tgt, "TESS_images", None)
+                            or [])
+        if sectors_built != sectors_requested:
+            last_drop = (sectors_built, sectors_requested)
+            last_error = (f"dropped sectors during target "
+                          f"construction: built {sectors_built} "
+                          f"of {sectors_requested} requested "
+                          f"sectors (the tool silently skipped "
+                          f"the rest)")
+            _log_phase(f"SECTOR DROP: built {sectors_built} of "
+                       f"{sectors_requested} requested sectors "
+                       f"(attempt {attempt}/{init_attempts})")
+            tgt = None
+            continue
         break
     if tgt is None:
+        if last_drop is not None:
+            return _failed(f"dropped sectors during target "
+                           f"construction: built {last_drop[0]} "
+                           f"of {last_drop[1]} requested "
+                           f"sectors (the tool silently skipped "
+                           f"the rest); the FPP would be computed "
+                           f"on a partial sector set")
         return _failed(f"target construction failed after "
                        f"{init_attempts} attempt(s): "
                        f"{last_error}")
-    # P4-8: fail loudly on dropped sectors. The tool's
-    # per-sector TessCut loop (triceratops.py ~242) catches
-    # every exception, prints "Sector N raised exception.
-    # Ignoring for validation." and continues — a stalled
-    # fetch (or a swallowed phase timeout) silently drops
-    # the sector and the tool returns with fewer images
-    # than requested sectors. self.sectors is never
-    # mutated, so the only honest record of what was built
-    # is len(TESS_images). A shortfall fails the run: an
-    # FPP computed on a subset of the requested sectors is
-    # a partial result, never a completion. A missing
-    # TESS_images attribute is the same failure (the
-    # completeness is unverifiable).
+    # Defensive invariant: the loop above only exits with
+    # tgt set on a full build (a drop retries or fails
+    # there). If this ever fires, the loop logic changed —
+    # fail loudly rather than compute an FPP on a partial
+    # sector set.
     sectors_built = len(getattr(tgt, "TESS_images", None)
                         or [])
     if sectors_built != sectors_requested:
